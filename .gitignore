@@ -16,3 +16,8 @@ node_modules/
 __pycache__/
 .venv/
 venv/
+
+# Go 构建产物
+/staleconnlab/lab
+*.test
+*.out

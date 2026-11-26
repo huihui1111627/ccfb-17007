@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>staleconnlab — 空闲连接复用撞车实验台</title>
+<link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+<header>
+  <h1>staleconnlab <small>网关空闲连接复用撞车模拟实验台</small></h1>
+  <div id="run-status" class="status">加载中…</div>
+</header>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>总览：预测错误率 vs 实测错误率</h2>
+    <div>
+      阶段：
+      <label><input type="radio" name="phase" value="A" checked> A 朴素配置</label>
+      <label><input type="radio" name="phase" value="B"> B 建议配置</label>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table id="overview-table">
+      <thead>
+        <tr>
+          <th>上游</th><th>画像</th><th>设备</th><th>流量</th>
+          <th>请求数</th><th>错误数</th><th>实测错误率</th><th>预测错误率</th>
+          <th>实测stale</th><th>预测stale</th><th>实测超时</th><th>预测超时</th>
+          <th>p50</th><th>p95</th><th>新建连接</th><th>复用率</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</section>
+
+<section class="panel two-col">
+  <div>
+    <h2>连接寿命分布 <small id="life-title"></small></h2>
+    <div id="life-hist" class="hist"></div>
+  </div>
+  <div>
+    <h2>出错时连接已空闲多久 <small id="idle-title"></small></h2>
+    <div id="idle-hist" class="hist"></div>
+  </div>
+</section>
+
+<section class="panel">
+  <h2>错误时刻 × 连接空闲时长（每个点一次失败尝试）</h2>
+  <div class="legend">
+    <span class="dot stale"></span>truth_stale
+    <span class="dot" style="background:#ff9d6b"></span>truth_stale_suspected
+    <span class="dot blackhole"></span>truth_blackhole
+    <span class="dot slow"></span>truth_upstream_slow
+    <span class="dot fivexx"></span>truth_upstream_5xx
+    <span class="dot other"></span>其它
+  </div>
+  <canvas id="scatter" width="1200" height="320"></canvas>
+</section>
+
+<section class="panel two-col">
+  <div>
+    <h2>归因混淆矩阵（真值 → 网关分类）</h2>
+    <div id="confusion"></div>
+  </div>
+  <div>
+    <h2>非幂等 POST 重试安全</h2>
+    <div id="post-safety"></div>
+    <h2 style="margin-top:18px">配置建议与理由</h2>
+    <div id="reco"></div>
+  </div>
+</section>
+
+<footer>
+  所有连接均为真实 TCP 套接字；时间按 scale 系数等比压缩。事件带连接 ID 全链路贯通，真值来自上游/设备事件而非网关自述。
+</footer>
+
+<script src="static/app.js"></script>
+</body>
+</html>
