@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StaleNet — 连接池空闲超时模拟</title>
+<style>
+  :root {
+    --bg:#0e1116; --panel:#161b22; --panel2:#1c232d; --line:#2a323d;
+    --text:#d8dee6; --muted:#8b97a5; --accent:#4ea1ff; --good:#3fb950;
+    --warn:#d29922; --bad:#f85149; --purple:#bc8cff; --cyan:#39c5cf;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+    font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif; }
+  header { padding:12px 20px; background:var(--panel); border-bottom:1px solid var(--line);
+    display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0; }
+  header .sub { color:var(--muted); font-size:12px; }
+  .status { padding:3px 10px; border-radius:12px; background:var(--panel2); border:1px solid var(--line); }
+  .status.running { border-color:var(--warn); color:var(--warn); }
+  .controls { display:flex; gap:8px; flex-wrap:wrap; margin-left:auto; }
+  button { background:var(--panel2); color:var(--text); border:1px solid var(--line);
+    border-radius:6px; padding:6px 12px; cursor:pointer; font-size:12px; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:#1f3552; border-color:var(--accent); }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  main { padding:16px 20px; display:grid; gap:16px; }
+  .grid { display:grid; gap:16px; }
+  .grid.cols-3 { grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); }
+  .grid.cols-2 { grid-template-columns:repeat(auto-fit,minmax(420px,1fr)); }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  .card h2 { font-size:13px; margin:0 0 10px; color:var(--accent); text-transform:uppercase; letter-spacing:.5px; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th,td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--muted); font-weight:600; position:sticky; top:0; background:var(--panel); }
+  td.num,th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  tr.clickable { cursor:pointer; }
+  tr.clickable:hover { background:var(--panel2); }
+  .pill { display:inline-block; padding:1px 8px; border-radius:10px; font-size:11px; }
+  .pill.high { background:#3d1418; color:var(--bad); }
+  .pill.medium { background:#3d2e12; color:var(--warn); }
+  .pill.low { background:#12301a; color:var(--good); }
+  .pill.negligible { background:var(--panel2); color:var(--muted); }
+  .label { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; }
+  .label.stale_reuse_likely,.label.stale_reuse_suspect { color:var(--bad); }
+  .label.timeout_suspect_blackhole_or_slow { color:var(--purple); }
+  .label.real_upstream_5xx { color:var(--warn); }
+  .label.ok { color:var(--good); }
+  .label.dial_failure { color:var(--cyan); }
+  .scroll { max-height:420px; overflow:auto; }
+  .tabs { display:flex; gap:6px; margin-bottom:12px; flex-wrap:wrap; }
+  .tab { padding:5px 12px; border-radius:6px; background:var(--panel2); border:1px solid var(--line); cursor:pointer; }
+  .tab.active { border-color:var(--accent); color:var(--accent); }
+  .kv { display:grid; grid-template-columns:160px 1fr; gap:4px 12px; font-size:12px; }
+  .kv .k { color:var(--muted); }
+  .bar { height:14px; background:var(--accent); border-radius:3px; min-width:1px; }
+  .bar.bad { background:var(--bad); }
+  svg { display:block; }
+  .axis { stroke:var(--line); stroke-width:1; }
+  .axis-text { fill:var(--muted); font-size:10px; }
+  .legend { display:flex; gap:14px; flex-wrap:wrap; font-size:11px; color:var(--muted); margin-top:6px; }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px; }
+  .muted { color:var(--muted); }
+  .delta-good { color:var(--good); } .delta-bad { color:var(--bad); }
+  .confusion td { text-align:center; }
+  .confusion td.diag { background:#12301a; color:var(--good); }
+  .confusion td.off { background:#3d1418; color:var(--bad); }
+  details { margin-top:8px; }
+  summary { cursor:pointer; color:var(--muted); }
+  .evidence { font-family:ui-monospace,monospace; font-size:11px; color:var(--muted);
+    background:var(--panel2); border-radius:6px; padding:8px; margin-top:6px; white-space:pre-wrap; }
+  .phase-banner { font-size:12px; color:var(--muted); }
+  select { background:var(--panel2); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>StaleNet <span class="sub">网关连接池空闲超时 / 僵死复用模拟（真实 TCP 套接字）</span></h1>
+  </div>
+  <span id="status" class="status">空闲</span>
+  <div class="controls">
+    <button onclick="runPhase('baseline')" class="primary">① 基线(错误配置)</button>
+    <button onclick="runPhase('probe')">② 仅加预复用探测</button>
+    <button onclick="runPhase('recommended')" class="primary">③ 推荐配置</button>
+    <button onclick="runPhase('retry-safe')">④ 安全重试</button>
+    <button onclick="runPhase('retry-naive')">⑤ 朴素重试(POST)</button>
+  </div>
+</header>
+
+<main>
+  <div class="card">
+    <h2>实验阶段</h2>
+    <div id="phaseTabs" class="tabs"></div>
+    <div id="phaseSummary"></div>
+  </div>
+
+  <div class="grid cols-3" id="summaryCards"></div>
+
+  <div class="grid cols-2">
+    <div class="card">
+      <h2>每上游：预测错误率 vs 实测错误率</h2>
+      <div class="scroll"><table id="upstreamTable"></table></div>
+    </div>
+    <div class="card">
+      <h2>归因混淆矩阵（网关判断 vs 真值）</h2>
+      <div id="confusion"></div>
+    </div>
+  </div>
+
+  <div class="grid cols-2">
+    <div class="card">
+      <h2>连接寿命分布 <span class="muted" id="histUpName"></span></h2>
+      <div id="lifeHist"></div>
+      <h2 style="margin-top:18px">复用时连接已空闲时长分布</h2>
+      <div id="idleHist"></div>
+      <div class="legend">
+        <span><i style="background:var(--accent)"></i>连接数</span>
+        <span><i style="background:var(--bad)"></i>发生错误的复用时刻</span>
+      </div>
+    </div>
+    <div class="card">
+      <h2>错误时间线（时刻 · 连接已空闲多久）</h2>
+      <div class="scroll" style="max-height:520px"><table id="errorTable"></table></div>
+    </div>
+  </div>
+
+  <div class="grid cols-2">
+    <div class="card">
+      <h2>配置建议（每个上游）</h2>
+      <div class="scroll"><table id="adviceTable"></table></div>
+    </div>
+    <div class="card">
+      <h2>重试安全分析（非幂等 POST）</h2>
+      <div id="retryPanel"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>逐条错误裁决（真值证据）</h2>
+    <div class="scroll" style="max-height:560px" id="verdicts"></div>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let phases = [], currentPhase = null, advice = [], topology = null, selectedUpstream = null;
+
+async function getJSON(url) { const r = await fetch(url); return r.json(); }
+async function postJSON(url) { const r = await fetch(url, {method:'POST'}); return r.json(); }
+
+function pct(x) { return (x*100).toFixed(3) + '%'; }
+function ms(x) { if (x == null) return '-'; if (x >= 1000) return (x/1000).toFixed(2)+'s'; return x+'ms'; }
+function esc(s){ return String(s??'').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+
+async function runPhase(name) {
+  try { await postJSON('/api/run?name=' + name); } catch(e) {}
+  setTimeout(pollStatus, 300);
+}
+
+async function pollStatus() {
+  const st = await getJSON('/api/status');
+  const el = $('status');
+  if (st.running) { el.textContent = '运行中：' + st.phase; el.className = 'status running'; setTimeout(pollStatus, 1000); }
+  else { el.textContent = '空闲'; el.className = 'status'; }
+  await refresh();
+}
+
+async function refresh() {
+  [phases, advice, topology] = await Promise.all([
+    getJSON('/api/phases'), getJSON('/api/advice'), getJSON('/api/topology')]);
+  renderPhaseTabs();
+  if (!currentPhase && phases.length) currentPhase = phases[phases.length-1].name;
+  const phase = phases.find(p => p.name === currentPhase) || phases[phases.length-1];
+  if (phase) renderPhase(phase);
+  renderAdvice();
+  renderErrors();
+}
+
+function renderPhaseTabs() {
+  $('phaseTabs').innerHTML = phases.map(p =>
+    `<span class="tab ${p.name===currentPhase?'active':''}" onclick="selectPhase('${p.name}')">${esc(p.name)}</span>`).join('')
+    || '<span class="muted">尚无阶段，点击右上角按钮开始实验</span>';
+}
+function selectPhase(name) { currentPhase = name; refresh(); }
+
+function renderPhase(p) {
+  const r = p.report || {};
+  const total = r.total || 0;
+  const errs = total - (r.truthCounts?.success || 0);
+  $('phaseSummary').innerHTML = `
+    <div class="kv">
+      <span class="k">阶段</span><span>${esc(p.name)} (${p.policy}) · ${new Date(p.startedAt).toLocaleTimeString()} → ${p.endedAt?new Date(p.endedAt).toLocaleTimeString():'运行中'}</span>
+      <span class="k">网关配置</span><span class="label">idle=${fmtDur(p.gatewayCfg.PoolIdleTimeout)} maxLife=${fmtDur(p.gatewayCfg.PoolMaxLifetime)} probe=${p.gatewayCfg.PreUseProbe} keepalive=${fmtDur(p.gatewayCfg.TCPKeepAlive)} reqTimeout=${fmtDur(p.gatewayCfg.RequestTimeout)}</span>
+      <span class="k">请求总数 / 失败</span><span>${total} / <b style="color:var(--bad)">${errs}</b> （${total?pct(errs/total):'0%'}）</span>
+      <span class="k">僵死复用 / 黑洞超时 / 网关超时 / 真实5xx</span>
+      <span><b style="color:var(--bad)">${r.staleCollisions||0}</b> / <b style="color:var(--purple)">${r.blackholeTimeouts||0}</b> / ${r.realGatewayTimeouts||0} / ${r.real5xx||0}</span>
+      <span class="k">归因一致率</span><span>${pct(r.overallMatch||0)}</span>
+    </div>`;
+  renderSummaryCards(p);
+  renderUpstreamTable(p);
+  renderConfusion(p);
+  renderHistograms(p);
+  renderRetry(p);
+  renderVerdicts(p);
+}
+
+function fmtDur(ns) { if (!ns) return 'off'; // Go Duration marshals as int64 nanoseconds
+  if (ns >= 1e9) return (ns/1e9).toFixed(1)+'s'; return Math.round(ns/1e6)+'ms'; }
+
+function renderSummaryCards(p) {
+  const r = p.report || {};
+  const cards = [
+    ['总请求', r.total||0, ''],
+    ['底层连接僵死复用(首尝试)', r.underlyingStale||0, 'var(--bad)'],
+    ['底层黑洞静默超时(首尝试)', r.underlyingBlackhole||0, 'var(--purple)'],
+    ['被重试成功恢复', r.recoveredByRetry||0, 'var(--cyan)'],
+    ['真实上游5xx', r.real5xx||0, 'var(--warn)'],
+    ['网关自身超时', r.realGatewayTimeouts||0, 'var(--accent)'],
+    ['POST重试(安全/危险)', `${r.postRetriedSafe||0}/${r.postRetriedUnsafe||0}`, r.postRetriedUnsafe?'var(--bad)':'var(--good)'],
+    ['实际重复下单', r.duplicatedOrders||0, r.duplicatedOrders?'var(--bad)':'var(--good)'],
+  ];
+  $('summaryCards').innerHTML = cards.map(([t,v,c]) =>
+    `<div class="card"><h2>${t}</h2><div style="font-size:26px;font-weight:600;color:${c||'var(--text)'}">${v}</div></div>`).join('');
+}
+
+function renderUpstreamTable(p) {
+  const rows = Object.values(p.stats || {}).map(st => {
+    const pred = st.prediction || {};
+    // Same basis as the oracle: first-attempt collisions, including ones a
+    // retry later recovered — not just the final failed outcome.
+    const underlying = (st.underlyingStale||0) + (st.underlyingBlackhole||0);
+    const actualUnderlying = st.total ? underlying/st.total : 0;
+    const finalErr = st.total ? st.errors/st.total : 0;
+    const predRate = pred.predErrorRate || 0;
+    const ratio = actualUnderlying > 0 ? (predRate/actualUnderlying) : (predRate>0?Infinity:1);
+    const risk = pred.riskLevel || 'negligible';
+    return `<tr class="clickable" onclick="selectUpstream('${esc(st.name)}')">
+      <td>${esc(st.name)}</td><td>${esc(st.profile)}</td>
+      <td class="num">${st.total}</td>
+      <td class="num"><span class="pill ${risk}">${risk}</span></td>
+      <td class="num">${pct(predRate)}</td>
+      <td class="num" style="color:${actualUnderlying>0?'var(--bad)':'var(--good)'}">${pct(actualUnderlying)}</td>
+      <td class="num muted">${isFinite(ratio)?ratio.toFixed(2):'∞'}</td>
+      <td class="num muted" title="最终仍失败的比例（重试后）">${pct(finalErr)}</td>
+      <td class="num">${st.underlyingStale||0}</td><td class="num">${st.underlyingBlackhole||0}</td>
+      <td class="num">${st.recoveredByRetry||0}</td>
+      <td class="num">${st.gwTimeout}</td><td class="num">${st.real5xx}</td>
+      <td class="num">${ms(st.meanLatencyMs)}</td>
+      <td class="num">${st.pool?.created||0}</td>
+    </tr>`;
+  }).join('');
+  $('upstreamTable').innerHTML = `<thead><tr>
+    <th>上游</th><th>运行时</th><th class="num">请求</th><th class="num">风险</th>
+    <th class="num">预测碰撞率</th><th class="num">实测底层碰撞率</th><th class="num">预测/实测</th>
+    <th class="num">最终失败率</th>
+    <th class="num">僵死</th><th class="num">黑洞</th><th class="num">重试恢复</th>
+    <th class="num">网关超时</th><th class="num">5xx</th>
+    <th class="num">平均延迟</th><th class="num">新建连接</th></tr></thead><tbody>${rows}</tbody>`;
+}
+
+function renderConfusion(p) {
+  const c = p.report?.confusion || {};
+  const gwLabels = Object.keys(c).sort();
+  const truthSet = new Set(); Object.values(c).forEach(m => Object.keys(m).forEach(k => truthSet.add(k)));
+  const truthLabels = [...truthSet].sort();
+  if (!gwLabels.length) { $('confusion').innerHTML = '<span class="muted">无数据</span>'; return; }
+  let html = '<table class="confusion"><thead><tr><th>网关判断 ↓ / 真值 →</th>' +
+    truthLabels.map(t => `<th class="label">${esc(t)}</th>`).join('') + '</tr></thead><tbody>';
+  for (const g of gwLabels) {
+    html += `<tr><th class="label">${esc(g)}</th>`;
+    for (const t of truthLabels) {
+      const v = c[g][t] || 0;
+      const agree = (g.includes('stale') && t.includes('stale')) ||
+        (g.includes('timeout') && t.includes('timeout')) ||
+        (g==='ok'&&t==='success') || (g==='real_upstream_5xx'&&t==='upstream_5xx') ||
+        (g==='dial_failure'&&t==='dial_failure');
+      html += `<td class="${v?(agree?'diag':'off'):''}">${v||''}</td>`;
+    }
+    html += '</tr>';
+  }
+  $('confusion').innerHTML = html + '</tbody></table><p class="muted" style="margin-top:8px">绿色=判断与真值一致；红色=误判。timeout 类网关只能给出"黑洞或慢上游"的二义结论，真值日志负责区分。</p>';
+}
+
+function selectUpstream(name) { selectedUpstream = name; const p = phases.find(x=>x.name===currentPhase); if(p) renderHistograms(p); }
+
+function histogramSVG(hist, errorPoints, w=620, h=180) {
+  if (!hist || !hist.counts || !hist.counts.length) return '<span class="muted">无数据</span>';
+  const bucket = hist.bucketMs, max = Math.max(...hist.counts, 1);
+  const bw = w / hist.counts.length;
+  let bars = hist.counts.map((v,i) => {
+    const bh = (v/max)*(h-30);
+    return `<rect x="${i*bw+0.5}" y="${h-20-bh}" width="${Math.max(bw-1,1)}" height="${bh}" fill="var(--accent)" opacity="0.75"/>`;
+  }).join('');
+  let marks = '';
+  for (const e of (errorPoints||[])) {
+    const x = Math.min((e.idleMs/bucket)*bw, w-2);
+    marks += `<line x1="${x}" x2="${x}" y1="0" y2="${h-20}" stroke="var(--bad)" stroke-width="1.5" opacity="0.85"/>`;
+  }
+  const ticks = [0, Math.floor(hist.counts.length/2), hist.counts.length-1]
+    .map(i => `<text class="axis-text" x="${i*bw}" y="${h-6}">${ms(i*bucket)}</text>`).join('');
+  return `<svg width="100%" viewBox="0 0 ${w} ${h}">${bars}${marks}
+    <line class="axis" x1="0" y1="${h-20}" x2="${w}" y2="${h-20}"/>${ticks}</svg>`;
+}
+
+function renderHistograms(p) {
+  const names = Object.keys(p.stats || {}).sort();
+  if (!selectedUpstream || !names.includes(selectedUpstream)) selectedUpstream = names[0];
+  $('histUpName').textContent = selectedUpstream ? '· ' + selectedUpstream : '';
+  const life = p.connLifetimeHist?.[selectedUpstream];
+  const idle = p.connIdleAtUseHist?.[selectedUpstream];
+  const errs = (p.errors||[]).filter(e => e.upstream === selectedUpstream);
+  $('lifeHist').innerHTML = histogramSVG(life, []);
+  $('idleHist').innerHTML = histogramSVG(idle, errs);
+}
+
+async function renderErrors() {
+  const errs = await getJSON('/api/errors?n=300');
+  if (!errs.length) { $('errorTable').innerHTML = '<span class="muted">暂无错误</span>'; return; }
+  $('errorTable').innerHTML = '<thead><tr><th>时刻</th><th>上游</th><th>请求</th><th>方法</th>
+    <th>网关判断</th><th class="num">已空闲</th><th class="num">连接寿命</th><th>复用?</th></tr></thead><tbody>' +
+    errs.map(e => `<tr><td class="muted">${new Date(e.at).toLocaleTimeString()}</td>
+      <td>${esc(e.upstream)}</td><td class="label">${esc(e.requestId)}</td><td>${esc(e.method)}</td>
+      <td class="label ${esc(e.gwLabel)}">${esc(e.gwLabel)}</td>
+      <td class="num">${ms(e.idleMs)}</td><td class="num">${ms(e.ageMs)}</td>
+      <td>${e.reused?'是':'否'}</td></tr>`).join('') + '</tbody>';
+}
+
+function renderAdvice() {
+  if (!advice.length) return;
+  $('adviceTable').innerHTML = '<thead><tr><th>上游</th><th>静默切断</th><th class="num">切断值</th>
+    <th class="num">建议网关idle</th><th>探测</th><th class="num">TCP保活</th><th>预期效果</th></tr></thead><tbody>' +
+    advice.map(a => `<tr>
+      <td>${esc(a.upstream)}</td><td class="muted">${esc(a.cutCause)}</td>
+      <td class="num">${fmtDur(a.effectiveCut)}</td>
+      <td class="num" style="color:var(--good)">${fmtDur(a.recommendedIdle)}</td>
+      <td>${a.probe?'✅':'—'}<div class="muted" style="font-size:10px">${esc(a.probeNote||'')}</div></td>
+      <td class="num">${a.keepAlive?fmtDur(a.keepAlive):'off'}</td>
+      <td style="white-space:normal;max-width:340px">${esc(a.expectedEffect)}</td></tr>`).join('') + '</tbody>';
+}
+
+function renderRetry(p) {
+  const r = p.report || {};
+  $('retryPanel').innerHTML = `
+    <div class="kv">
+      <span class="k">POST 被重试次数</span><span>${r.postRetried||0}</span>
+      <span class="k">证明确未到达、安全</span><span class="delta-good">${r.postRetriedSafe||0}</span>
+      <span class="k">无法证明未到达、危险</span><span class="delta-bad">${r.postRetriedUnsafe||0}</span>
+      <span class="k">上游实际重复处理订单</span><span class="delta-bad">${r.duplicatedOrders||0}</span>
+    </div>
+    <p class="muted" style="margin-top:10px">规则：GET/HEAD 等幂等请求任何传输错误都可重试；POST 仅当连接在请求完整写出前已确认关闭（<span class="label">stale_reuse_likely</span>、无响应字节、上游无 receipt 事件）才安全。
+    超时和写后 RST 都不能证明上游没收到——朴素策略在这些情况下重试会产生重复订单。对比阶段④/⑤可见。</p>`;
+}
+
+function renderVerdicts(p) {
+  const vs = (p.report?.verdicts || []).filter(v => v.truthLabel !== 'success').slice(0, 150);
+  if (!vs.length) { $('verdicts').innerHTML = '<span class="muted">该阶段无错误</span>'; return; }
+  $('verdicts').innerHTML = vs.map(v => `
+    <details ${v.truthLabel!==v.gwLabel?'open':''}>
+      <summary><span class="label ${esc(v.gwLabel)}">${esc(v.gwLabel)}</span>
+        → 真值 <b class="${v.match?'delta-good':'delta-bad'}">${esc(v.truthLabel)}</b>
+        <span class="muted">· ${esc(v.upstream)} · ${esc(v.requestId)} · ${esc(v.method)}
+        · 复用=${v.reused} · 空闲=${ms(v.idleMsAtUse)} · 重试=${v.attempts}次
+        · POST重试实际安全=${v.retryActuallySafe}</span></summary>
+      <div class="evidence">${(v.truthEvidence||[]).map(esc).join('\n')}</div>
+    </details>`).join('');
+}
+
+refresh();
+setInterval(pollStatus, 2000);
+</script>
+</body>
+</html>
